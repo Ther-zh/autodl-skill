@@ -1,0 +1,196 @@
+---
+name: autodl
+description: 管理 AutoDL 云端 GPU 实例：开机、关机、查询实例状态、获取 SSH 连接信息。普通实例（控制台实例）用 scripts/autodl_manager.py 安全适配器管理（内置危险动作拦截、凭据脱敏、诊断分类）；容器实例 Pro（ID 以 pro- 开头）用官方 Rest API。触发场景：用户提到 AutoDL、需要开/关 GPU 实例、查实例状态/列表、要 SSH 连接信息、控制云端算力资源。触发词：autodl、开机、关机、启动实例、停止实例、实例状态、实例列表、SSH连接、GPU实例、power_on、power_off、snapshot。负面边界：不负责实例内操作（SSH 内命令另用 ssh-remote-workflow）。
+---
+
+# 🔌 AutoDL 实例管理 Skill
+
+双通道管理 AutoDL GPU 实例。**先判断实例类型，再选通道**：
+
+| 实例类型 | 判定方法 | 管理通道 |
+|---|---|---|
+| 普通实例（控制台开的） | ID 形如 `015c4bb84b-d1e7e35f`（无 pro- 前缀） | `scripts/autodl_manager.py` 安全适配器（见通道 A） |
+| 容器实例 Pro | ID 以 `pro-` 开头（如 `pro-76576c61fdf1`） | 官方 Rest API（见通道 B） |
+
+---
+
+## 通道 A：普通实例 → autodl_manager.py 安全适配器
+
+### 环境校验（调用前）
+
+```powershell
+python -X utf8 scripts\autodl_manager.py --help   # 失败则: pip install autodlctl
+Test-Path "$env:USERPROFILE\.config\autodlctl\storage_state.json"
+```
+
+- 登录态文件（storage state）路径：`~/.config/autodlctl/storage_state.json`
+- 失效时重新登录：`autodlctl auth --headless false --pause-seconds 150`（弹出浏览器，用户手动登录后自动保存）
+- 底层是 Playwright 驱动本机 Chrome
+- 适配器依赖 `autodlctl`（pip 包，MIT License，© 2026 LINGHAO ZHANG）与 `playwright`（Apache-2.0）
+
+### 命令手册
+
+| 操作 | 命令 |
+|---|---|
+| 列出实例（全分页） | `python -X utf8 scripts\autodl_manager.py list` |
+| 过滤 | 加 `--query <文本>` / `--status` / `--gpu-model` / `--limit` / `--sort-by` |
+| 实例详情（硬件/镜像/计费，只读） | `python -X utf8 scripts\autodl_manager.py detail --instance "<ID 或名称>"` |
+| 诊断（API 字段 + 分类，只读） | `python -X utf8 scripts\autodl_manager.py diagnose --instance "<ID 或名称>"` |
+| 状态监听（只记录变化，绝不自动操作） | `python -X utf8 scripts\autodl_manager.py watch --instance <ID> --interval 60 --max-runs 60 [--out log.txt]` |
+| 开机（预览，需 --confirm） | `python -X utf8 scripts\autodl_manager.py start --instance <完整ID> --mode gpu\|nocard [--confirm]` |
+| 关机（预览，需 --confirm） | `python -X utf8 scripts\autodl_manager.py stop --instance <完整ID> [--confirm]` |
+| 开机后取 SSH 信息 | `start --confirm --reveal-credentials`（仅当用户明确要密码时） |
+| 查余额 | `python -X utf8 scripts\autodl_manager.py balance` |
+
+### 铁律（违反即事故）
+
+1. **写操作（start/stop）只接受完整 container_id**（正则校验），不接受名称/模糊文本；名称只用于只读命令。先 `list` 查出 ID 再操作。
+2. **默认只输出操作预览**，必须显式 `--confirm` 才真正执行；操作后适配器会重读控制面 API 输出回执（started_at/stopped_at/status_at）。
+3. **危险词硬拦截**：确认弹层的标题或按钮含 销毁/释放/删除 立即中止。注意弹层正文的说明文字（如"GPU将会释放"）不是危险信号，只有标题/按钮命中才拦截。
+4. **SSH 密码默认 [REDACTED]**，绝不写进会话日志/文件；`--reveal-credentials` 仅在用户明确要求时使用。
+5. **禁止无证据断言**：实例被关但无定时关机、无 OOM 时，verdict 只能是 `control_plane_shutdown`（原因仅在 AutoDL 后台可见），回复用户"需提交工单/查后台日志定责"，不得编造"机房维护""风控"等结论。
+
+### 开机模式选择（agent 必须主动判断，不能只等 GPU 不足）
+
+`start --mode` 由**任务类型**决定，不是等 GPU 不足才用无卡模式：
+
+| 任务类型 | 模式 | 理由 |
+|---|---|---|
+| 跑代码/训练/推理/GPU 计算 | `--mode gpu`（默认） | 需要 GPU |
+| **只检查/修改代码、看文件、配置环境、查日志（不跑 GPU 任务）** | `--mode nocard` | 不占 GPU、更省钱，照样能 SSH 操作 |
+
+**无卡模式纪律（铁律）：**
+- 无卡模式是独立的开机方式（CPU 受限），**不是** CPU 实例的普通开机
+- 无卡模式开机入口在实例行的「更多」下拉菜单中（「无卡模式开机」）
+- 用无卡模式完成检查/修改后，**必须** `stop --instance <完整ID> --confirm` 关机——无卡模式同样按量计费，任务结束立即关
+- GPU 实例 GPU 不足时行内只有「无卡模式开机」按钮（`--mode gpu` 会报错提示），按任务类型改 `--mode nocard` 重试即可
+
+### 状态名对照（重要，旧脚本用错词会反复误判）
+
+| 控制台显示 | 适配器状态 | 含义 |
+|---|---|---|
+| 运行中 | `running` | 实例已开机（无卡模式显示"运行中 无卡模式"） |
+| 已关机 | `stopped` | 实例已关机 |
+| 开机中 | `starting` | 正在开机 |
+| 关机中 | `stopping` | 正在关机 |
+| 开机失败 | `error` | 开机失败（常见原因：GPU 不足） |
+
+历史脚本用 `power != '已开机'` 判断会永远误判——正确判断是 `已关机` 才算关机。
+
+### 网络断连 vs 真关机判定矩阵（diagnose 输出 verdict）
+
+| 控制面 status | SSH 可达 | verdict | 结论 |
+|---|---|---|---|
+| running | 否 | `network_issue` | 实例没关机，是网络/网关问题，重试连接即可 |
+| stopped + timed_shutdown_at.Valid | — | `timed_shutdown` | 设置了定时关机 |
+| stopped + oom_killed | — | `oom_killed` | 内存耗尽被关 |
+| stopped（无定时/无 OOM） | — | `control_plane_shutdown` | 平台侧关机，原因需查后台日志/工单，**不得臆断** |
+| running | 是 | `unknown` | 一切正常 |
+
+`ssh_reachable` 只在 running 时探测（socket 连接 proxy_host:ssh_port）。
+
+### 标准工作流（普通实例）
+
+```mermaid
+graph TD
+    A[收到普通实例操作请求] --> B[list 查实例列表/状态]
+    B --> C{用户给了完整 ID 还是名称?}
+    C -->|名称/模糊| D[list 结果里挑出目标实例, 向用户确认 ID]
+    C -->|完整 ID| D
+    D --> E{操作类型}
+    E -->|开机| F{任务要跑 GPU 吗?}
+    F -->|是| F1[start --mode gpu --instance <ID>] --> F2[预览] --> F3{用户确认?} --> F4[加 --confirm 执行, 输出回执]
+    F -->|否, 只检查/改代码/配置| F5[start --mode nocard --instance <ID>] --> F6[预览] --> F7{用户确认?} --> F8[加 --confirm 执行]
+    F8 --> F9[任务完成立即 stop --confirm 关机]
+    E -->|关机| G[stop --instance <ID>] --> G1[预览] --> G2{用户确认?} --> G3[加 --confirm 执行, 输出回执]
+    E -->|查 SSH 信息| H[实例已运行时 start 无副作用已跳过 或 --reveal-credentials]
+    E -->|查状态| I[list --query 过滤 或 detail]
+    E -->|原因不明关机| J[diagnose 看 verdict, 按矩阵回复, 需要时提交工单]
+```
+
+### Windows 输出处理（实测结论，勿改）
+
+- **`python -X utf8 -m autodlctl` / 适配器输出是严格 UTF-8**；直接跑 `autodlctl` 子进程是 **CP936/GBK**。统一用适配器（内部已强制 `-X utf8`），PowerShell 5.1 下加前缀 `$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8` 防乱码。
+- 中文乱码是显示层问题，文件/数据本身正常；判断成功看 `success: true/false` 字段。
+- PowerShell 5.1 管道可能给 stdout 加 BOM，脚本内已处理；手工读 JSON 时用 `python -X utf8` 解码。
+
+---
+
+## 通道 B：容器实例 Pro → 官方 Rest API
+
+### API 基础信息
+
+- **Host**: `https://api.autodl.com`
+- **认证方式**: `Authorization: <token>`（请求头，**不加** Bearer）
+- **Token 存放**: 本地 `config.json` 的 `api_token` 字段（部署目录各自独立，不入 Git）
+- **前置条件**: 个人实名认证或企业认证
+- **注意**: 普通实例（控制台实例）**不在**此 API 范围内，Pro 实例列表独立
+
+### 可用接口
+
+| 操作 | 方法与路径 | 关键参数 |
+|---|---|---|
+| 开机 | `POST /api/v1/dev/instance/pro/power_on` | `instance_uuid`(必填), `payload:"gpu"`(必填,仅支持有卡模式), `start_command`(可选) |
+| 关机 | `POST /api/v1/dev/instance/pro/power_off` | `instance_uuid` |
+| 查状态 | `GET /api/v1/dev/instance/pro/status` | `instance_uuid`，返回 `running`/`stopped` 等 |
+| 实例详情(含SSH) | `GET /api/v1/dev/instance/pro/snapshot` | `instance_uuid`，返回 `ssh_command`/`proxy_host`/`root_password`/`ssh_port` |
+| 实例列表 | `POST /api/v1/dev/instance/pro/list` | `page_index`, `page_size`（**skill 必须先 list 拿 UUID**） |
+| 创建实例 | `POST /api/v1/dev/instance/pro/create` | 按量计费, `gpu_spec_uuid`/`image_uuid`/`cuda_v_from`/`req_gpu_amount` 等 |
+| 释放实例 | `POST /api/v1/dev/instance/pro/release` | `instance_uuid`（**先关机**） |
+| 保存镜像 | `POST /api/v1/dev/instance/pro/image/save` | `instance_uuid`, `image_name` |
+| 私有镜像列表 | `POST /api/v1/dev/instance/pro/image/private/list` | `page_index`, `page_size` |
+
+成功判断：响应 `code === "Success"`。官方文档：`https://api.autodl.com/docs/instance_pro_api/`
+
+### Pro 实例标准流程
+
+1. **先 `list` 拿 instance_uuid**（用户说"开机/关机/查状态"但没给 ID 时，先列出来让用户确认）
+2. 开机：`status` → 若 `stopped` 则 `power_on` → 轮询 `status` 直到 `running` → `snapshot` 取 SSH 信息
+3. 关机：`status` → 若 `running` 则 `power_off` → 轮询直到 `stopped`
+
+---
+
+## 💡 使用示例（向用户展示）
+
+- "帮我给 autodl 实例开个机" → 通道 A，先 `list` 确认 ID → `start --confirm`
+- "查一下实例 <ID> 的状态" → 通道 A `list --query` 或 `diagnose`
+- "把实例 xxx 关掉" → 通道 A，先确认 ID → `stop --confirm`
+- "为什么我的实例又关机了" → 通道 A `diagnose`，按判定矩阵回复，原因不明时建议提交工单
+- "我要连 autodl 实例 xxx，把 SSH 信息给我" → 通道 A 已运行实例用 `start --instance <ID> --confirm --reveal-credentials`（或提示用户控制台复制）
+- "pro-76576c61fdf1 开机" → 通道 B（ID 带 pro- 前缀）
+
+## ⚠️ 注意事项
+
+- **开机/关机会改变实例状态并产生费用**，执行前向用户确认实例 ID 和影响；start/stop 默认预览，加 `--confirm` 才执行
+- **无卡模式（`--mode nocard`）只用于不跑 GPU 任务的场景**（检查/改代码、配置环境），任务结束必须立即 `stop --confirm` 关机
+- 按量计费实例关机后 GPU 会被释放（控制台原文），再次开机可能遇到 GPU 不足无法开机——提醒用户
+- SSH 密码是敏感信息，只在用户需要连接时展示，不写入任何日志/文件
+- Token 与登录态文件都是敏感信息，不外泄、不进 git
+- autodlctl 的 storage state 里含登录 cookie，禁止复制到共享目录
+- Pro API 的 `payload` 只支持 `"gpu"`（有卡模式）；无卡模式只能走 autodlctl
+- 关机 15 天后实例会被自动释放（数据盘删除），长停机前提醒用户备份到 `/root/autodl-fs`
+- Pro API 需实名认证；若 401/权限错误，检查 token 是否过期或账号认证状态
+
+## 🧪 测试
+
+```powershell
+python -X utf8 -m pytest tests -v     # 纯函数单测：状态标准化/唯一解析/危险拦截/脱敏/诊断分类
+```
+
+## 📂 文件结构
+
+```
+autodl/
+├── SKILL.md                    # 本文件（双通道）
+├── config.json                 # Pro API token 配置（本地，不入 Git）
+├── scripts/
+│   └── autodl_manager.py       # 安全适配器（唯一入口，普通实例）
+├── tests/
+│   └── test_autodl_manager.py  # 纯函数单测
+├── sync-deploy.ps1             # 提交后自动部署脚本（.githooks/post-commit 调用）
+└── .githooks/
+    ├── pre-commit              # 提交前跑 pytest，失败阻止提交
+    └── post-commit             # 提交后同步到各部署目录
+~/.config/autodlctl/
+└── storage_state.json          # autodlctl 登录态（本地，不入 Git）
+```

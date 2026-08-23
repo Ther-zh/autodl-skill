@@ -1,0 +1,18 @@
+# 凭据与登录态（绝不入仓）
+config.json
+storage_state.json
+.autodl/
+
+# 本地开发工具（不随公开仓库分发）
+sync-deploy.ps1
+.githooks/
+dbg_*.py
+
+# Python 缓存与测试产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# 部署目录留痕
+*.bak

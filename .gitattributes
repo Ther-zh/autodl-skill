@@ -1,0 +1,5 @@
+* text=auto
+
+# Python / Markdown 统一 LF
+*.py text eol=lf
+*.md text eol=lf
