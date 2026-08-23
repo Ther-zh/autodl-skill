@@ -36,8 +36,10 @@ Test-Path "$env:USERPROFILE\.config\autodlctl\storage_state.json"
 | 过滤 | 加 `--query <文本>` / `--status` / `--gpu-model` / `--limit` / `--sort-by` |
 | 实例详情（硬件/镜像/计费，只读） | `python -X utf8 scripts\autodl_manager.py detail --instance "<ID 或名称>"` |
 | 诊断（API 字段 + 分类，只读） | `python -X utf8 scripts\autodl_manager.py diagnose --instance "<ID 或名称>"` |
+| 检查 GPU（开机前必查，只读） | `python -X utf8 scripts\autodl_manager.py check-gpu --instance "<ID 或名称>"` |
 | 状态监听（只记录变化，绝不自动操作） | `python -X utf8 scripts\autodl_manager.py watch --instance <ID> --interval 60 --max-runs 60 [--out log.txt]` |
 | 开机（预览，需 --confirm） | `python -X utf8 scripts\autodl_manager.py start --instance <完整ID> --mode gpu\|nocard [--confirm]` |
+| 强制尝试开机（跳过 GPU 预检） | `start --instance <完整ID> --mode gpu --confirm --skip-gpu-check` |
 | 关机（预览，需 --confirm） | `python -X utf8 scripts\autodl_manager.py stop --instance <完整ID> [--confirm]` |
 | 开机后取 SSH 信息 | `start --confirm --reveal-credentials`（仅当用户明确要密码时） |
 | 查余额 | `python -X utf8 scripts\autodl_manager.py balance` |
@@ -47,6 +49,7 @@ Test-Path "$env:USERPROFILE\.config\autodlctl\storage_state.json"
 1. **写操作（start/stop）只接受完整 container_id**（正则校验），不接受名称/模糊文本；名称只用于只读命令。先 `list` 查出 ID 再操作。
 2. **默认只输出操作预览**，必须显式 `--confirm` 才真正执行；操作后适配器会重读控制面 API 输出回执（started_at/stopped_at/status_at）。
 3. **危险词硬拦截**：确认弹层的标题或按钮含 销毁/释放/删除 立即中止。注意弹层正文的说明文字（如"GPU将会释放"）不是危险信号，只有标题/按钮命中才拦截。
+4. **gpu 模式开机前必查 GPU**：先 `check-gpu --instance <ID>`（或看 list 的 gpu_supply/gpu_free）。主机 GPU 不足时 `start --mode gpu` **默认直接拦截**（返回 `blocked: gpu_unavailable`），反复试没有意义；改 `--mode nocard` 或等待/换实例。只有 `--skip-gpu-check` 才强制尝试——即便如此，平台仍会弹"空闲GPU不足"框，适配器识别后自动中止，不会误开机。
 4. **SSH 密码默认 [REDACTED]**，绝不写进会话日志/文件；`--reveal-credentials` 仅在用户明确要求时使用。
 5. **禁止无证据断言**：实例被关但无定时关机、无 OOM 时，verdict 只能是 `control_plane_shutdown`（原因仅在 AutoDL 后台可见），回复用户"需提交工单/查后台日志定责"，不得编造"机房维护""风控"等结论。
 
@@ -98,7 +101,10 @@ graph TD
     C -->|名称/模糊| D[list 结果里挑出目标实例, 向用户确认 ID]
     C -->|完整 ID| D
     D --> E{操作类型}
-    E -->|开机| F{任务要跑 GPU 吗?}
+    E -->|开机| E0[check-gpu 查 GPU]
+    E0 --> E0a{GPU 充足?}
+    E0a -->|否| E0b[blocked: gpu_unavailable, 建议 nocard/等待/换实例]
+    E0a -->|是| F{任务要跑 GPU 吗?}
     F -->|是| F1[start --mode gpu --instance <ID>] --> F2[预览] --> F3{用户确认?} --> F4[加 --confirm 执行, 输出回执]
     F -->|否, 只检查/改代码/配置| F5[start --mode nocard --instance <ID>] --> F6[预览] --> F7{用户确认?} --> F8[加 --confirm 执行]
     F8 --> F9[任务完成立即 stop --confirm 关机]

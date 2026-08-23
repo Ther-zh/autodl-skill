@@ -132,6 +132,51 @@ def test_action_labels_rejects_unknown():
         raise AssertionError("expected ValueError for unknown mode")
 
 
+# --- evaluate_gpu ------------------------------------------------------------
+
+def _gpu_inst(supply=None, free=None, total=None):
+    inst = {"status": {}, "host_info": {}}
+    if supply is not None:
+        inst["status"]["gpu_supply"] = supply
+    if free is not None:
+        inst["host_info"]["gpu_free"] = free
+    if total is not None:
+        inst["host_info"]["gpu_total"] = total
+    return inst
+
+
+def test_gpu_ready_supply():
+    assert m.evaluate_gpu(_gpu_inst(supply="GPU充足"))["verdict"] == "ready"
+
+
+def test_gpu_ready_free():
+    assert m.evaluate_gpu(_gpu_inst(free=2, total=8))["verdict"] == "ready"
+
+
+def test_gpu_tight_supply():
+    out = m.evaluate_gpu(_gpu_inst(supply="GPU紧张"))
+    assert out["verdict"] == "tight"
+    assert "nocard" in out["suggestion"]
+
+
+def test_gpu_tight_zero_free():
+    assert m.evaluate_gpu(_gpu_inst(free=0, total=8))["verdict"] == "tight"
+
+
+def test_gpu_unknown_missing_fields():
+    assert m.evaluate_gpu(_gpu_inst())["verdict"] == "unknown"
+
+
+def test_gpu_tight_priority_over_supply():
+    # 0 free wins even if supply string is stale/absent
+    assert m.evaluate_gpu(_gpu_inst(supply="GPU充足", free=0))["verdict"] == "tight"
+
+
+def test_gpu_ready_priority_unknown_supply():
+    # free>0 wins even if supply field is null (running instances often show null)
+    assert m.evaluate_gpu(_gpu_inst(free=3, total=10))["verdict"] == "ready"
+
+
 def test_assert_no_danger_blocks_destructive_words():
     for text in ("确定要释放实例吗？", "销毁后数据不可恢复", "删除该部署？"):
         try:
@@ -175,6 +220,23 @@ def test_overlay_allows_body_mention_of_gpu_release():
         ["取消", "确定"],
     )
     m.assert_safe_overlay(None, None)
+
+
+# --- is_gpu_shortage_text ----------------------------------------------------
+
+def test_gpu_shortage_dialog_detected():
+    text = (
+        "该主机空闲GPU不足\n实例GPU需求数量：1 卡\n主机GPU空闲数量：0 卡\n"
+        "您可以：\n1. (推荐)克隆实例\n2. 无卡模式开机\n3. 等待GPU释放\n我知道了"
+    )
+    assert m.is_gpu_shortage_text(text) is True
+
+
+def test_gpu_shortage_not_confused_with_shutdown_box():
+    # 关机确认框 "GPU将会释放" 不是 GPU 不足
+    assert m.is_gpu_shortage_text("确认关机吗？\n按量计费的实例关机后GPU将会释放") is False
+    assert m.is_gpu_shortage_text(None) is False
+    assert m.is_gpu_shortage_text("") is False
 
 
 # --- redact_sensitive --------------------------------------------------------

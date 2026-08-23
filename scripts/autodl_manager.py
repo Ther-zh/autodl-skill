@@ -115,6 +115,48 @@ def action_labels(mode: str) -> tuple[str, ...]:
     raise ValueError(f"unsupported mode: {mode}")
 
 
+def evaluate_gpu(inst: dict[str, Any]) -> dict[str, Any]:
+    """Whether the instance's host machine has free GPU capacity for a gpu-mode boot.
+
+    Verdicts:
+      ready   -> GPU supply is sufficient (gpu_supply mentions 充足 or gpu_free > 0)
+      tight   -> GPU is scarce (gpu_supply mentions 紧张/不足 or gpu_free == 0)
+      unknown -> fields missing (running instances often show null); caller may
+                 fall back to attempting the boot, which the console will still gate.
+    """
+    status = inst.get("status") or {}
+    supply = status.get("gpu_supply") or ""
+    host = inst.get("host_info") or {}
+    try:
+        free = int(host.get("gpu_free"))
+    except (TypeError, ValueError):
+        free = None
+    try:
+        total = int(host.get("gpu_total"))
+    except (TypeError, ValueError):
+        total = None
+
+    if "紧张" in supply or "不足" in supply or free == 0:
+        verdict = "tight"
+    elif "充足" in supply or (free is not None and free > 0):
+        verdict = "ready"
+    else:
+        verdict = "unknown"
+
+    suggestion = {
+        "ready": "GPU 充足，可直接 gpu 模式开机",
+        "tight": "当前机器 GPU 不足：建议 --mode nocard 无卡模式开机，或等待/换实例；反复试 gpu 开机通常无效",
+        "unknown": "GPU 状态未知：可尝试 gpu 模式开机（控制台仍会拦截），或先 --mode nocard",
+    }[verdict]
+    return {
+        "verdict": verdict,
+        "gpu_supply": supply or None,
+        "gpu_free": free,
+        "gpu_total": total,
+        "suggestion": suggestion,
+    }
+
+
 def assert_no_danger(text: str | None) -> None:
     if not text:
         return
@@ -136,6 +178,14 @@ def assert_safe_overlay(text: str | None, buttons: list[str] | None = None) -> N
         hits += [w for w in DANGER_WORDS if w in btn]
     if hits:
         raise ValueError(f"destructive action blocked (matched: {hits})")
+
+
+def is_gpu_shortage_text(text: str | None) -> bool:
+    """Platform's own GPU-shortage dialog (shown after clicking 开机 when the
+    host has no free GPU): "该主机空闲GPU不足 / 实例GPU需求数量…".
+    """
+    t = text or ""
+    return "空闲GPU不足" in t or ("GPU" in t and "不足" in t and "需求数量" in t)
 
 
 def redact_sensitive(obj: Any, reveal: bool = False) -> Any:
@@ -280,6 +330,14 @@ async def _click_confirm(page) -> None:
             await cand.first.click()
             return
     raise RuntimeError("confirmation button (确定/确认) not found in message box")
+
+
+async def _dismiss_box(page) -> None:
+    for label in ("我知道了", "知道了", "关闭"):
+        cand = page.locator(".el-message-box").get_by_role("button", name=label, exact=True)
+        if await cand.count() > 0:
+            await cand.first.click()
+            return
 
 
 async def _wait_row_state(page, container_id: str, markers: tuple[str, ...], timeout_s: int = 120) -> str:
@@ -452,6 +510,23 @@ async def cmd_diagnose(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+async def cmd_check_gpu(args: argparse.Namespace) -> dict[str, Any]:
+    instances = _list_instances(query=args.instance)
+    inst = resolve_unique_instance(instances, args.instance)
+    cid = inst["container_id"]
+    gpu = evaluate_gpu(inst)
+    return {
+        "success": True,
+        "container_id": cid,
+        "name": (inst.get("identity") or {}).get("name"),
+        "host": (inst.get("identity") or {}).get("host"),
+        "gpu_model": inst.get("gpu_model"),
+        "state": normalize_state((inst.get("status") or {}).get("text")),
+        "gpu": gpu,
+        "can_start_gpu_mode": gpu["verdict"] == "ready",
+    }
+
+
 async def cmd_watch(args: argparse.Namespace) -> dict[str, Any]:
     instances = _list_instances()
     inst = resolve_unique_instance(instances, args.instance)
@@ -513,6 +588,18 @@ async def cmd_action(args: argparse.Namespace, action: str) -> dict[str, Any]:
         return {"success": True, "container_id": cid, "skipped": "already_stopped", "state": current_state}
 
     mode = getattr(args, "mode", "gpu")
+    if action == "start" and mode == "gpu" and not getattr(args, "skip_gpu_check", False):
+        gpu = evaluate_gpu(inst)
+        if gpu["verdict"] == "tight":
+            return {
+                "success": True,
+                "container_id": cid,
+                "action": action,
+                "mode": mode,
+                "blocked": "gpu_unavailable",
+                "gpu": gpu,
+                "message": "GPU 不足，已拦截 gpu 模式开机。建议 --mode nocard 无卡模式开机，或等待/换实例（--skip-gpu-check 可强制尝试）",
+            }
     if not args.confirm:
         return {
             "success": True,
@@ -552,6 +639,16 @@ async def cmd_action(args: argparse.Namespace, action: str) -> dict[str, Any]:
 
         box_text = await _wait_message_box(page)
         if box_text is not None:
+            if is_gpu_shortage_text(box_text.get("text")):
+                await _dismiss_box(page)
+                return {
+                    "success": True,
+                    "container_id": cid,
+                    "action": action,
+                    "mode": getattr(args, "mode", "gpu"),
+                    "blocked": "gpu_unavailable",
+                    "message": "平台提示该主机空闲 GPU 不足，已中止开机；建议 --mode nocard 无卡模式开机或等待/换实例",
+                }
             assert_safe_overlay(box_text.get("text"), box_text.get("buttons"))
             await _click_confirm(page)
 
@@ -608,6 +705,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag = sub.add_parser("diagnose", help="Diagnose one instance from console API + SSH probe")
     p_diag.add_argument("--instance", required=True)
 
+    p_gpu = sub.add_parser("check-gpu", help="Check GPU availability before a gpu-mode boot (read-only)")
+    p_gpu.add_argument("--instance", required=True)
+
     p_watch = sub.add_parser("watch", help="Log state transitions only (never auto-acts)")
     p_watch.add_argument("--instance", required=True)
     p_watch.add_argument("--interval", type=int, default=60)
@@ -621,6 +721,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("gpu", "nocard"),
         default="gpu",
         help="gpu=有卡开机（默认，跑代码/训练）；nocard=无卡模式开机（只检查/改代码、配置环境，不跑 GPU 任务）",
+    )
+    p_start.add_argument(
+        "--skip-gpu-check",
+        action="store_true",
+        help="跳过开机前 GPU 预检（GPU 不足时默认拦截 gpu 模式开机）",
     )
     p_start.add_argument("--confirm", action="store_true")
     p_start.add_argument("--reveal-credentials", action="store_true")
@@ -644,6 +749,8 @@ async def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         return await cmd_detail(args)
     if args.command == "diagnose":
         return await cmd_diagnose(args)
+    if args.command == "check-gpu":
+        return await cmd_check_gpu(args)
     if args.command == "watch":
         return await cmd_watch(args)
     if args.command in ("start", "stop"):
