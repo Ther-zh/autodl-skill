@@ -122,6 +122,41 @@ graph TD
 
 ---
 
+## 通道 A.2：Managed Lifecycle CLI（autodl-safe / adl）
+
+当任务需要「托管运行 + 自动关机」时用本通道，不要裸跑 auto_recover 类脚本。
+
+### 命令面
+
+| 操作 | 命令 |
+|---|---|
+| 注册别名（存 alias→ID，不存密码） | `adl profile add qikan --instance <完整ID> --mode gpu` |
+| 前台托管运行（自动开机+建 lease+刷新活动；超时/agent 退出后任务继续托管） | `adl exec qikan -- python train.py --epochs 10` |
+| 后台提交 | `adl submit qikan -- python train.py` |
+| 任务列表/状态/日志/取消（TERM→KILL） | `adl jobs` / `adl status <job_id>` / `adl logs <job_id> --tail 100` / `adl cancel <job_id>` |
+| 传输/单命令（确保开机+刷新活动） | `adl upload qikan f.txt /root/f.txt` / `adl download qikan /root/r.txt r.txt` / `adl shell qikan -- nvidia-smi` |
+| 保活/释放 | `adl hold qikan --for 2` / `adl release qikan` |
+| 后台控制器（**只 STOP+RENEW，无 START**） | `adl supervisor start/status/stop/once` |
+| 环境体检 | `adl doctor`、`adl host-key`、`adl host-key --replace --instance <ID>` |
+| lease 状态 | `adl lease [--instance <ID>]` |
+
+### 铁律（Managed 通道专属）
+
+1. **前台 CLI 是唯一有 START 权限的组件**；supervisor 代码路径不含 start（有测试强制）。用户手动关机 → lease 永久 `REVOKED`，永不自动重启。
+2. **idle 判定**：无活跃 job/operation/shell + 无 hold + 远端状态已知 + 无外部 GPU 进程，连续 25 分钟才关机（两阶段复核）。注册 job 运行中永不因 idle 关机；GPU 利用率低不算 idle。
+3. **72h 平台保险**：lease 创建即设 AutoDL 定时关机 now+72h，剩余<24h 滚动续期；只取消自己创建且时间戳匹配的 timer（CAS）；非 CLI timer 绝不覆盖（冲突报警）。
+4. **凭据只在系统 Keyring**；SQLite 不存密码/cookie/token/原始命令；host key TOFU（变化硬拦截，`host-key trust --replace` 显式重信）。
+5. **远端命令必须走 wrapper 前台运行**，禁止命令内 `nohup &`/tmux/screen 绕过托管。
+6. **SSH 认证失败 → DEGRADED**（暂停自动关机、优先保任务），绝不触发开机。
+
+### 快速示例
+
+```powershell
+adl profile add qikan --instance 015c4bb84b-d1e7e35f
+adl exec qikan -- python train.py        # 自动开机，前台跟随；断开后任务继续
+adl supervisor start                     # 空闲 25 分钟后自动关机，72h 保险兜底
+```
+
 ## 通道 B：容器实例 Pro → 官方 Rest API
 
 ### API 基础信息
@@ -180,23 +215,34 @@ graph TD
 ## 🧪 测试
 
 ```powershell
-python -X utf8 -m pytest tests -v     # 纯函数单测：状态标准化/唯一解析/危险拦截/脱敏/诊断分类
+python -X utf8 -m pytest tests -v     # 162 个纯函数单测：状态机/危险拦截/脱敏/诊断分类/lease/idle/failsafe CAS/job wrapper(fake SSH)/supervisor 权限边界
 ```
 
 ## 📂 文件结构
 
 ```
 autodl/
-├── SKILL.md                    # 本文件（双通道）
+├── SKILL.md                    # 本文件（双通道 + Managed 通道）
 ├── config.json                 # Pro API token 配置（本地，不入 Git）
+├── pyproject.toml              # autodl-safe 包（autodl-safe / adl 入口）
+├── src/autodl_safe/
+│   ├── cli.py                  # 命令面（profile/exec/submit/jobs/.../doctor）
+│   ├── control_plane.py        # 电源/定时关机操作（PowerClient）
+│   ├── credentials.py          # Keyring 存储 + 控制台凭据读取
+│   ├── ssh.py                  # Paramiko + TOFU + key 优先
+│   ├── jobs.py                 # 远端 job wrapper（进程组/start-token/日志）
+│   ├── leases.py               # idle 决策引擎（纯函数）
+│   ├── failsafe.py             # 72h 保险策略（CAS/续期/冲突）
+│   ├── supervisor.py           # 后台控制器（STOP+RENEW only）
+│   ├── models.py / state.py    # 领域模型 + SQLite(WAL) + 审计
+│   └── browser.py              # Playwright 公共原语
 ├── scripts/
-│   └── autodl_manager.py       # 安全适配器（唯一入口，普通实例）
-├── tests/
-│   └── test_autodl_manager.py  # 纯函数单测
-├── sync-deploy.ps1             # 提交后自动部署脚本（.githooks/post-commit 调用）
-└── .githooks/
-    ├── pre-commit              # 提交前跑 pytest，失败阻止提交
-    └── post-commit             # 提交后同步到各部署目录
-~/.config/autodlctl/
-└── storage_state.json          # autodlctl 登录态（本地，不入 Git）
+│   └── autodl_manager.py       # 安全适配器（兼容入口，普通实例）
+├── tests/                      # 162 个纯函数单测
+├── sync-deploy.ps1             # 本地开发：部署到 ~/.cline + ~/.workbuddy（不入 Git）
+└── .githooks/                  # 本地 pre-commit(pytest)/post-commit(同步)（不入 Git）
 ```
+
+本地状态目录 `~/.autodl-safe/`：`state.db`（SQLite WAL，无凭据）、`known_hosts`（TOFU）、`supervisor.lock`（leader lock）、`supervisor.log`。
+
+`~/.config/autodlctl/storage_state.json`：autodlctl 登录态（本地，不入 Git）。

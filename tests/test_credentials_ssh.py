@@ -11,8 +11,8 @@ from autodl_safe.ssh import AuthError, Ssh, _shq, _load_host_keys
 # --- parse_ssh_command ------------------------------------------------------
 
 def test_parse_ssh_command_standard():
-    r = parse_ssh_command("ssh -p 43384 root@connect.nmb2.seetacloud.com")
-    assert r == {"port": 43384, "username": "root", "host": "connect.nmb2.seetacloud.com"}
+    r = parse_ssh_command("ssh -p 43384 root@connect.example.com")
+    assert r == {"port": 43384, "username": "root", "host": "connect.example.com"}
 
 
 def test_parse_ssh_command_no_port():

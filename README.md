@@ -2,17 +2,28 @@
 
 Safe management of [AutoDL](https://www.autodl.com) cloud GPU instances (agent skill).
 
-Two channels, chosen by instance type:
+Two layers, chosen by need:
+
+| Layer | Purpose | Entry point |
+|---|---|---|
+| **Managed lifecycle CLI** (`autodl-safe` / `adl`) | leases, managed jobs, idle auto-shutdown, 72h platform failsafe, supervisor | `pip install -e .` → `adl <command>` |
+| **Safe adapter** (ordinary console instances) | list/detail/diagnose/start/stop/balance with hard safety guards | `scripts/autodl_manager.py` |
 
 | Instance type | How to tell | Management channel |
 |---|---|---|
-| Ordinary (console) instances | ID like `015c4bb84b-d1e7e35f` (no `pro-` prefix) | `scripts/autodl_manager.py` — safe browser-automation adapter |
+| Ordinary (console) instances | ID like `015c4bb84b-d1e7e35f` (no `pro-` prefix) | `adl` / `scripts/autodl_manager.py` — safe browser-automation adapter |
 | Container Pro instances | ID starts with `pro-` | Official REST API (see SKILL.md channel B) |
 
 The adapter wraps [`autodlctl`](https://pypi.org/project/autodlctl/) (Playwright browser automation) with hard safety guards.
 
 ## Features
 
+- **Managed job lifecycle** — `exec`/`submit` launch remote jobs through a process-group wrapper (PID + start-token + logs + exit code); the wrapper is the only backgrounding mechanism, so commands cannot bypass it with `nohup`/`&`
+- **Lease + idle reaper** — a local supervisor decides shutdown from multi-signal idle (no active jobs/operations/shells, no hold, known remote state, no external GPU process), with a two-phase 25-minute grace recheck; a registered running job never counts as idle
+- **72h platform failsafe** — AutoDL timed shutdown is set at lease creation and rolling-renewed; only timers the CLI created are ever cancelled (CAS); foreign timers are never overwritten
+- **Manual-shutdown revocation** — if the user stops an instance while a lease is active, the lease is permanently `REVOKED`; the supervisor never auto-restarts
+- **Control boundary** — the foreground CLI is the only component with START authority; the supervisor module contains no start path (enforced by test)
+- **Credential hygiene** — SSH passwords live only in the system keyring; SQLite stores no passwords/cookies/tokens/raw commands; key-first auth with TOFU host-key verification (change = hard block, `host-key trust --replace` to re-accept)
 - **Full-pagination listing** — all instances across pages (upstream `detail/start/stop` only scan visible rows)
 - **Strict UTF-8 JSON output** — always invoked via `python -X utf8`; no GBK/console mojibake ambiguity
 - **Safe write ops** — `start`/`stop` require an exact `container_id` (regex-validated) plus an explicit `--confirm`; default is preview-only
@@ -24,8 +35,9 @@ The adapter wraps [`autodlctl`](https://pypi.org/project/autodlctl/) (Playwright
 ## Requirements
 
 - Python 3.10+
-- `pip install autodlctl playwright`
+- `pip install -e .` (installs autodlctl, paramiko, keyring, psutil) plus `pip install playwright`
 - Playwright browser: `playwright install chromium` (or use installed Chrome/Edge)
+- A system keyring backend (Windows Credential Manager / macOS Keychain / Linux Secret Service)
 
 ### Third-party notices
 
@@ -41,7 +53,7 @@ The AutoDL service itself is a third-party cloud service; this project is not af
 
 ```powershell
 # 1. install
-pip install autodlctl playwright
+pip install -e . playwright
 
 # 2. log in once (opens a browser; session is saved to ~/.config/autodlctl/storage_state.json)
 autodlctl auth --headless false --pause-seconds 150
@@ -55,6 +67,47 @@ python -X utf8 scripts\autodl_manager.py start --instance <container_id> --confi
 # 5. stop (preview first, then confirm)
 python -X utf8 scripts\autodl_manager.py stop --instance <container_id> --confirm
 ```
+
+## Managed lifecycle CLI
+
+```powershell
+# register an alias (credentials are fetched from the console and stored in the keyring, never printed)
+adl profile add qikan --instance <container_id> --mode gpu
+
+# run a managed job in the foreground (auto-starts the instance, creates a lease, refreshes activity)
+adl exec qikan -- python train.py --epochs 10
+# if the follow times out or your agent exits, the job keeps running managed:
+adl jobs
+adl status <job_id>
+adl logs <job_id> --tail 100
+adl cancel <job_id>
+
+# background launch
+adl submit qikan -- python train.py
+
+# transfers / one-off shell (each ensures the instance is running and refreshes the lease)
+adl upload qikan local.txt /root/local.txt
+adl download qikan /root/result.txt result.txt
+adl shell qikan -- nvidia-smi
+
+# keep alive / release
+adl hold qikan --for 2
+adl release qikan
+
+# background lifecycle controller (STOP + failsafe renewal only; never starts)
+adl supervisor start
+adl supervisor status
+adl supervisor stop
+adl supervisor once        # one reconcile pass
+
+# diagnostics
+adl doctor
+adl host-key               # list TOFU-known hosts
+adl host-key --replace --instance <container_id>   # re-trust a changed host key
+```
+
+Power events, idle transitions, revocations and failsafe renewals are all recorded in the audit
+events table (`~/.autodl-safe/state.db`) with source + reason + before/after state.
 
 All commands print JSON with `success: true/false`. On Windows PowerShell 5.1 (GBK console), prefix
 `$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8` to avoid mojibake — data is
@@ -73,12 +126,14 @@ always UTF-8 regardless of what the console displays.
 python -X utf8 -m pytest tests -v
 ```
 
-Unit tests cover state normalization, unique instance resolution, destructive-action blocking,
-credential redaction, and diagnosis classification.
+162 unit tests cover state normalization, unique instance resolution, destructive-action blocking,
+credential redaction, diagnosis classification, the lease state machine, idle heuristics, failsafe
+CAS semantics, job-wrapper command building (with a fake SSH remote), and the supervisor authority
+boundary (its module contains no start call).
 
 ## License
 
 MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Ther-zh.
 
-This project is a skill document set (SKILL.md) plus a thin safe adapter around `autodlctl`; it is
+This project is a skill document set (SKILL.md) plus a safe adapter around `autodlctl`; it is
 not an official AutoDL product.

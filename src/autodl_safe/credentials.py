@@ -29,7 +29,7 @@ class CredentialError(RuntimeError):
 def parse_ssh_command(cmd: str) -> dict[str, Any] | None:
     """Parse an AutoDL ssh_command string.
 
-    Accepts: "ssh -p 43384 root@connect.nmb2.seetacloud.com"
+    Accepts: "ssh -p 43384 root@connect.example.com"
     Returns {'port': int|22, 'username': str, 'host': str} or None.
     """
     m = SSH_CMD_RE.match((cmd or "").strip())
