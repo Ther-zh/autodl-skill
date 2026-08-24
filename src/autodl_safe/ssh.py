@@ -179,6 +179,24 @@ class Ssh:
         finally:
             sftp.close()
 
+    def sftp_put(self, local_path: str | Path, remote_path: str) -> None:
+        if self.client is None:
+            raise RuntimeError("not connected")
+        sftp = self.client.open_sftp()
+        try:
+            sftp.put(str(local_path), remote_path)
+        finally:
+            sftp.close()
+
+    def sftp_get(self, remote_path: str, local_path: str | Path) -> None:
+        if self.client is None:
+            raise RuntimeError("not connected")
+        sftp = self.client.open_sftp()
+        try:
+            sftp.get(remote_path, str(local_path))
+        finally:
+            sftp.close()
+
     # -- key management ---------------------------------------------------
 
     def install_public_key(self) -> bool:

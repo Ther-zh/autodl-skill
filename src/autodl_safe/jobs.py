@@ -127,10 +127,11 @@ def job_state_from_status(status: dict[str, Any]) -> JobState:
 class JobManager:
     """Submit / exec / status / logs / cancel against a remote AutoDL instance.
 
-    ssh_factory returns a CONNECTED Ssh (injected for testability).
+    ssh_factory(instance_id) returns a CONNECTED Ssh (injected for
+    testability; the CLI wires it to keyring-based credential resolution).
     """
 
-    def __init__(self, db: DB, ssh_factory: Callable[[], Ssh]) -> None:
+    def __init__(self, db: DB, ssh_factory: Callable[[str], Ssh]) -> None:
         self.db = db
         self.jobs = Jobs(db)
         self.ops = Operations(db)
@@ -156,7 +157,7 @@ class JobManager:
         self.jobs.put(Job(job_id=job_id, instance_id=instance_id, op_id=op_id,
                           state=JobState.SUBMITTED, token=token))
 
-        ssh = self._ssh_factory()
+        ssh = self._ssh_factory(instance_id)
         try:
             code, out, err = ssh.exec_command(build_wrapper_install_command(wrapper_b64), timeout=60)
             if code != 0:
@@ -198,7 +199,7 @@ class JobManager:
         job = self.jobs.get(job_id)
         if job is None:
             raise KeyError(f"unknown job: {job_id}")
-        ssh = self._ssh_factory()
+        ssh = self._ssh_factory(job.instance_id)
         try:
             code, out, err = ssh.exec_command(build_status_command(job_id, job.token), timeout=30)
             if code != 0:
@@ -228,7 +229,7 @@ class JobManager:
         job = self.jobs.get(job_id)
         if job is None:
             raise KeyError(f"unknown job: {job_id}")
-        ssh = self._ssh_factory()
+        ssh = self._ssh_factory(job.instance_id)
         try:
             code, out, err = ssh.exec_command(build_logs_command(job_id, tail), timeout=30)
             if code != 0:
@@ -244,7 +245,7 @@ class JobManager:
         if job is None:
             raise KeyError(f"unknown job: {job_id}")
         token = job.token
-        ssh = self._ssh_factory()
+        ssh = self._ssh_factory(job.instance_id)
         try:
             code, out, err = ssh.exec_command(build_cancel_command(job_id, token), timeout=30)
             if code != 0:

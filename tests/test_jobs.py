@@ -162,7 +162,7 @@ class FakeSsh:
 def env(tmp_path):
     db = DB(tmp_path / "t.db")
     remote = FakeRemote()
-    ssh_factory = lambda: FakeSsh(remote)
+    ssh_factory = lambda instance_id: FakeSsh(remote)
     mgr = JobManager(db, ssh_factory)
     yield db, remote, mgr
     db.close()

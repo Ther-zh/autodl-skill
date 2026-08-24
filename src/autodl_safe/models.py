@@ -12,6 +12,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import re
+
+CONTAINER_ID_RE = re.compile(r"(?=[a-z0-9-]*\d)[a-z0-9]{8,12}-[a-z0-9]{8}", re.IGNORECASE)
+
+
+def is_full_container_id(text: str) -> bool:
+    return bool(CONTAINER_ID_RE.fullmatch((text or "").strip()))
 
 
 class LeaseState(str, Enum):
