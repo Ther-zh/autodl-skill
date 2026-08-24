@@ -89,6 +89,7 @@ class Job:
     started_at: int | None = None
     finished_at: int | None = None
     log_path: str = ""               # remote manifest/log path, not content
+    token: str = ""                  # start token (PID-reuse guard; not a secret)
     created_at: int = 0
     updated_at: int = 0
 

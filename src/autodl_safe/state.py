@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at  INTEGER,
     finished_at INTEGER,
     log_path    TEXT NOT NULL DEFAULT '',
+    token       TEXT NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL
 );
@@ -257,10 +258,11 @@ class Jobs:
     def put(self, job: Job) -> None:
         self.db.execute(
             "INSERT OR REPLACE INTO jobs(job_id, instance_id, op_id, state, remote_pid, exit_code, "
-            "started_at, finished_at, log_path, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "started_at, finished_at, log_path, token, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 job.job_id, job.instance_id, job.op_id, job.state.value, job.remote_pid, job.exit_code,
-                job.started_at, job.finished_at, job.log_path, job.created_at or now(), job.updated_at or now(),
+                job.started_at, job.finished_at, job.log_path, job.token,
+                job.created_at or now(), job.updated_at or now(),
             ),
         )
 
@@ -285,6 +287,7 @@ class Jobs:
             job_id=r["job_id"], instance_id=r["instance_id"], op_id=r["op_id"],
             state=JobState(r["state"]), remote_pid=r["remote_pid"], exit_code=r["exit_code"],
             started_at=r["started_at"], finished_at=r["finished_at"], log_path=r["log_path"],
+            token=r["token"],
             created_at=r["created_at"], updated_at=r["updated_at"],
         )
 
