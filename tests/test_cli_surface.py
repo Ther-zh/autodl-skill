@@ -32,7 +32,7 @@ def _has_argument(parser, cmd: str, flag: str) -> bool:
 
 def test_legacy_subcommand_set_stable():
     cmds = _subcommands(legacy.build_parser())
-    assert cmds == {"list", "detail", "check-gpu", "diagnose", "watch", "start", "stop", "balance"}
+    assert cmds == {"list", "detail", "check-gpu", "diagnose", "watch", "start", "stop", "balance", "ssh-info"}
 
 
 def test_legacy_write_gates_present():

@@ -11,6 +11,7 @@ passed through to scripts/autodl_manager.py unchanged.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 import time
@@ -130,12 +131,13 @@ class App:
                       ssh_password=creds["ssh_password"])
             ssh.connect(prefer_key=True, install_key=True)
             return ssh
-        except AuthError:
-            # one refresh-and-retry
+        except (AuthError, OSError):
+            # one refresh-and-retry (covers stale password AND stale endpoint)
             try:
                 creds = self._refresh_credentials(instance_id)
             except CredentialError:
                 pass
+            parsed = _parse(creds) or parsed  # re-parse after refresh
             try:
                 ssh = Ssh(host=parsed["host"], port=parsed["port"], username=parsed["username"],
                           ssh_password=creds["ssh_password"])
@@ -144,13 +146,13 @@ class App:
             except AuthError as exc:
                 self._degrade(instance_id, f"ssh auth failed: {exc}")
                 raise
-            except HostKeyChanged as exc:
+            except HostKeyChanged:
                 raise
         except HostKeyChanged:
             raise
 
     def _refresh_credentials(self, instance_id: str) -> dict[str, str]:
-        creds = fetch_console_credentials(instance_id, str(self.power.state_path))
+        creds = asyncio.run(fetch_console_credentials(instance_id, str(self.power.state_path)))
         self.cred.set(instance_id, creds["ssh_command"], creds["ssh_password"])
         return creds
 
@@ -456,6 +458,37 @@ def cmd_legacy(app: App, args: argparse.Namespace, command: str) -> dict[str, An
     return app.power._legacy([command, *getattr(args, "passthrough", [])])
 
 
+def cmd_ssh_info(app: App, args: argparse.Namespace) -> dict[str, Any]:
+    """Standalone SSH credential retrieval, decoupled from start.
+
+    Works for any RUNNING instance regardless of how it was started.
+    Default: endpoint only, password [REDACTED].
+    --refresh: force re-fetch from console (stale keyring / endpoint drift).
+    --reveal-credentials: show real password (user explicitly requested).
+    """
+    instance_id = app.resolve_instance(args.instance)
+    if not _is_running(app.power, instance_id):
+        raise RuntimeError(f"instance {instance_id} is not running; SSH credentials only exist while running")
+    refresh = getattr(args, "refresh", False)
+    creds = app.cred.get(instance_id)
+    if creds is None or refresh:
+        creds = app._refresh_credentials(instance_id)
+    parsed = _parse(creds)
+    if parsed is None:
+        raise RuntimeError(f"ssh_command unparseable for {instance_id}")
+    reveal = getattr(args, "reveal_credentials", False)
+    return {
+        "success": True,
+        "container_id": instance_id,
+        "ssh_command": creds["ssh_command"],
+        "ssh_host": parsed["host"],
+        "ssh_port": parsed["port"],
+        "ssh_username": parsed["username"],
+        "ssh_password": creds["ssh_password"] if reveal else "[REDACTED]",
+        "refreshed": refresh,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
@@ -541,6 +574,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--replace", action="store_true")
     p.add_argument("--instance")
 
+    p = sub.add_parser("ssh-info", help="SSH credentials for a running instance (decoupled from start)")
+    p.add_argument("--instance", required=True)
+    p.add_argument("--refresh", action="store_true", help="force re-fetch from console")
+    p.add_argument("--reveal-credentials", action="store_true", help="show real password")
+
     # legacy subcommands registered for help/discovery; dispatch is handled by
     # main() before argparse (REMAINDER cannot consume dash-prefixed args)
     for legacy_cmd in LEGACY_COMMANDS:
@@ -585,6 +623,8 @@ def _dispatch(app: App, args: argparse.Namespace) -> dict[str, Any]:
         return cmd_doctor(app, args)
     if cmd == "host-key":
         return cmd_host_key(app, args)
+    if cmd == "ssh-info":
+        return cmd_ssh_info(app, args)
     if cmd in ("list", "detail", "check-gpu", "diagnose", "start", "stop", "balance"):
         return cmd_legacy(app, args, cmd)
     raise ValueError(f"unsupported command: {cmd}")

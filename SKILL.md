@@ -37,6 +37,7 @@ Test-Path "$env:USERPROFILE\.config\autodlctl\storage_state.json"
 | 实例详情（硬件/镜像/计费，只读） | `python -X utf8 scripts\autodl_manager.py detail --instance "<ID 或名称>"` |
 | 诊断（API 字段 + 分类，只读） | `python -X utf8 scripts\autodl_manager.py diagnose --instance "<ID 或名称>"` |
 | 检查 GPU（开机前必查，只读） | `python -X utf8 scripts\autodl_manager.py check-gpu --instance "<ID 或名称>"` |
+| SSH 凭据（已运行实例，与 start 解耦） | `python -X utf8 scripts\autodl_manager.py ssh-info --instance <完整ID> [--reveal-credentials]` |
 | 状态监听（只记录变化，绝不自动操作） | `python -X utf8 scripts\autodl_manager.py watch --instance <ID> --interval 60 --max-runs 60 [--out log.txt]` |
 | 开机（预览，需 --confirm） | `python -X utf8 scripts\autodl_manager.py start --instance <完整ID> --mode gpu\|nocard [--confirm]` |
 | 强制尝试开机（跳过 GPU 预检） | `start --instance <完整ID> --mode gpu --confirm --skip-gpu-check` |
@@ -52,6 +53,20 @@ Test-Path "$env:USERPROFILE\.config\autodlctl\storage_state.json"
 4. **gpu 模式开机前必查 GPU**：先 `check-gpu --instance <ID>`（或看 list 的 gpu_supply/gpu_free）。主机 GPU 不足时 `start --mode gpu` **默认直接拦截**（返回 `blocked: gpu_unavailable`），反复试没有意义；改 `--mode nocard` 或等待/换实例。只有 `--skip-gpu-check` 才强制尝试——即便如此，平台仍会弹"空闲GPU不足"框，适配器识别后自动中止，不会误开机。
 4. **SSH 密码默认 [REDACTED]**，绝不写进会话日志/文件；`--reveal-credentials` 仅在用户明确要求时使用。
 5. **禁止无证据断言**：实例被关但无定时关机、无 OOM 时，verdict 只能是 `control_plane_shutdown`（原因仅在 AutoDL 后台可见），回复用户"需提交工单/查后台日志定责"，不得编造"机房维护""风控"等结论。
+
+### SSH 凭据获取路由（重要，避免 agent 向用户索要密码）
+
+AutoDL 实例的 SSH 端口/密码在每次开机后可能变化。**不要依赖静态配置**（如 `agentsshcli` 的 `~/.agent-ssh-cli/config.json`），除非该条目是刚创建且验证过的。
+
+| 场景 | 正确做法 |
+|---|---|
+| 需要 SSH 连接一个 AutoDL 实例 | 先 `ssh-info --instance <ID>` 获取当前 endpoint；密码默认脱敏，仅用户明确要求时加 `--reveal-credentials` |
+| 实例刚由 `start --confirm` 开机 | `start --confirm --reveal-credentials` 直接返回凭据 |
+| 实例已经是运行中（别人开的/之前开的） | `ssh-info --instance <ID> [--reveal-credentials]`，与 start 解耦 |
+| `agentsshcli` 连接失败（端口/密码错误） | 先用 `ssh-info` 确认当前 endpoint，再决定是更新 `agentsshcli` 配置还是直接用适配器 |
+| 实例未运行 | `ssh-info` 会报错（凭据仅运行时存在）；需要先 `start` |
+
+**铁律：在向用户索要 SSH 密码之前，必须先尝试 `ssh-info`。** 如果 `ssh-info` 失败（实例未运行/浏览器异常），再向用户确认。
 
 ### 开机模式选择（agent 必须主动判断，不能只等 GPU 不足）
 

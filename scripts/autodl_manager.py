@@ -564,6 +564,62 @@ async def cmd_watch(args: argparse.Namespace) -> dict[str, Any]:
 # Write commands (start / stop) — preview by default, require --confirm
 # ---------------------------------------------------------------------------
 
+async def _fetch_running_credentials(cid: str) -> dict[str, Any]:
+    """Fetch SSH credentials for a RUNNING instance (browser + clipboard).
+
+    Used by ssh-info and by start --reveal-credentials when already running.
+    """
+    from autodlctl.commands.instances import wait_for_instance_list_ready
+    from autodlctl.page_ops import copy_running_instance_credentials
+    from autodlctl.runtime import browser_page
+
+    async with browser_page(headless=True, timeout_ms=120000, storage_state_path=str(STATE_PATH),
+                            permissions=["clipboard-read", "clipboard-write"]) as (_ctx, page):
+        await page.goto(LIST_URL, wait_until="domcontentloaded")
+        await wait_for_instance_list_ready(page, timeout_ms=120000)
+        await _fill_search(page, cid)
+        rows = page.get_by_role("row").filter(has_text=cid)
+        if await rows.count() != 1:
+            raise RuntimeError(f"expected exactly 1 row for {cid}, found {await rows.count()}")
+        row = rows.first
+        row_text = normalize_space(await row.inner_text())
+        if "运行中" not in row_text:
+            raise RuntimeError(f"instance {cid} is not running; SSH credentials only exist while running")
+        creds = await copy_running_instance_credentials(page, row)
+        if not creds or not creds.get("ssh_command"):
+            raise RuntimeError("console returned no SSH credentials")
+        return {
+            "success": True,
+            "container_id": cid,
+            "ssh_command": creds["ssh_command"],
+            "ssh_password": creds.get("ssh_password", ""),
+        }
+
+
+async def cmd_ssh_info(args: argparse.Namespace) -> dict[str, Any]:
+    """Standalone SSH credential retrieval, decoupled from start.
+
+    Works for any RUNNING instance regardless of how it was started.
+    Default: endpoint only, password [REDACTED].
+    --reveal-credentials: show real password (user explicitly requested).
+    """
+    if not is_full_container_id(args.instance):
+        raise ValueError(
+            "ssh-info requires the exact container_id (e.g. 015c4bb84b-d1e7e35f); "
+            "run `list` first and copy the id"
+        )
+    cid = args.instance
+    instances = _list_instances(query=cid)
+    inst = resolve_unique_instance(instances, cid)
+    current_state = normalize_state((inst.get("status") or {}).get("text"))
+    if current_state != "running":
+        raise RuntimeError(f"instance {cid} is not running (state={current_state}); SSH credentials only exist while running")
+    result = await _fetch_running_credentials(cid)
+    if not getattr(args, "reveal_credentials", False):
+        result["ssh_password"] = "[REDACTED]"
+    return result
+
+
 async def cmd_action(args: argparse.Namespace, action: str) -> dict[str, Any]:
     from autodlctl.commands.instances import wait_for_instance_list_ready
     from autodlctl.page_ops import copy_running_instance_credentials
@@ -583,6 +639,9 @@ async def cmd_action(args: argparse.Namespace, action: str) -> dict[str, Any]:
     current_state = normalize_state(current_text)
 
     if action == "start" and current_state == "running":
+        if getattr(args, "reveal_credentials", False):
+            # fetch credentials for already-running instance (decoupled from start)
+            return await _fetch_running_credentials(cid)
         return {"success": True, "container_id": cid, "skipped": "already_running", "state": current_state}
     if action == "stop" and current_state == "stopped":
         return {"success": True, "container_id": cid, "skipped": "already_stopped", "state": current_state}
@@ -737,6 +796,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--max-wait-s", type=int, default=120)
 
     sub.add_parser("balance", help="Query account balance")
+
+    p_ssh = sub.add_parser("ssh-info", help="SSH credentials for a running instance (decoupled from start)")
+    p_ssh.add_argument("--instance", required=True)
+    p_ssh.add_argument("--reveal-credentials", action="store_true", help="show real password (default: [REDACTED])")
+
     return parser
 
 
@@ -755,6 +819,8 @@ async def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         return await cmd_watch(args)
     if args.command in ("start", "stop"):
         return await cmd_action(args, args.command)
+    if args.command == "ssh-info":
+        return await cmd_ssh_info(args)
     raise ValueError(f"unsupported command: {args.command}")
 
 
