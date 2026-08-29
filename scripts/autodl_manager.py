@@ -181,11 +181,21 @@ def assert_safe_overlay(text: str | None, buttons: list[str] | None = None) -> N
 
 
 def is_gpu_shortage_text(text: str | None) -> bool:
-    """Platform's own GPU-shortage dialog (shown after clicking 开机 when the
-    host has no free GPU): "该主机空闲GPU不足 / 实例GPU需求数量…".
+    """Detect the platform's GPU-shortage BOOT-BLOCK dialog.
+
+    Shown only AFTER clicking 开机 when the host lacks a free GPU. Its title
+    is a boot-failure message ("开机失败") or the message states the host has
+    no free GPU ("该主机空闲GPU不足", "实例GPU需求数量…").
+
+    IMPORTANT: this must NOT match the STOP-confirmation dialog, whose body
+    warns "再次开机时可能面临空闲GPU不足无法开机" — matching that would
+    abort a legitimate shutdown.
     """
     t = text or ""
-    return "空闲GPU不足" in t or ("GPU" in t and "不足" in t and "需求数量" in t)
+    # stop-confirm dialog guard: title is 确认关机吗 — never a boot-block
+    if "确认关机" in t and "取消" in t:
+        return False
+    return "开机失败" in t or "该主机空闲GPU" in t or ("GPU" in t and "需求数量" in t)
 
 
 def redact_sensitive(obj: Any, reveal: bool = False) -> Any:
