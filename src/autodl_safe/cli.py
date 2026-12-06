@@ -4,7 +4,7 @@ Foreground CLI = the ONLY component with START authority. It also owns
 profile management, job launch, activity touch, lease hold/release, the
 supervisor daemon lifecycle, and diagnostics.
 
-Legacy commands (list/detail/check-gpu/diagnose/start/stop/balance) are
+Legacy commands (list/detail/check-gpu/diagnose/start/stop/balance/refresh) are
 passed through to scripts/autodl_manager.py unchanged.
 """
 
@@ -493,7 +493,7 @@ def cmd_ssh_info(app: App, args: argparse.Namespace) -> dict[str, Any]:
 # Parser
 # ---------------------------------------------------------------------------
 
-LEGACY_COMMANDS = ("list", "detail", "check-gpu", "diagnose", "start", "stop", "balance")
+LEGACY_COMMANDS = ("list", "detail", "check-gpu", "diagnose", "start", "stop", "balance", "refresh")
 
 
 def is_legacy_command(argv: list[str] | None) -> bool:
@@ -625,7 +625,7 @@ def _dispatch(app: App, args: argparse.Namespace) -> dict[str, Any]:
         return cmd_host_key(app, args)
     if cmd == "ssh-info":
         return cmd_ssh_info(app, args)
-    if cmd in ("list", "detail", "check-gpu", "diagnose", "start", "stop", "balance"):
+    if cmd in ("list", "detail", "check-gpu", "diagnose", "start", "stop", "balance", "refresh"):
         return cmd_legacy(app, args, cmd)
     raise ValueError(f"unsupported command: {cmd}")
 

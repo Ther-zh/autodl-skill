@@ -3,6 +3,7 @@
 
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -310,3 +311,225 @@ def test_classify_control_plane_no_invention():
 def test_classify_unknown_running_state():
     api = {"status": "starting"}
     assert m.classify_diagnosis(api, None)["verdict"] == "unknown"
+
+
+# --- release countdown / refresh planning -----------------------------------
+
+def test_parse_release_countdown_days_hours_minutes():
+    out = m.parse_release_countdown("5天20小时26分后释放")
+    assert out is not None
+    assert out["total_seconds"] == 5 * 86400 + 20 * 3600 + 26 * 60
+    assert out["total_days"] == round((5 * 86400 + 20 * 3600 + 26 * 60) / 86400, 2)
+
+
+def test_parse_release_countdown_hours_only():
+    out = m.parse_release_countdown("23小时后释放")
+    assert out is not None
+    assert out["total_seconds"] == 23 * 3600
+
+
+def test_parse_release_countdown_minutes_only():
+    out = m.parse_release_countdown("59分后释放")
+    assert out is not None
+    assert out["total_seconds"] == 59 * 60
+
+
+def test_parse_release_countdown_running_phrase():
+    # running rows show this; callers must check power state before treating it as due
+    out = m.parse_release_countdown("关机15天后释放")
+    assert out is not None
+    assert out["total_seconds"] == 15 * 86400
+
+
+def test_parse_release_countdown_whitespace():
+    out = m.parse_release_countdown("5天 20小时 26分 后释放")
+    assert out is not None
+    assert out["total_seconds"] == 5 * 86400 + 20 * 3600 + 26 * 60
+
+
+def test_parse_release_countdown_invalid():
+    for text in (None, "", "已关机", "运行中 无卡模式", "暂无数据"):
+        assert m.parse_release_countdown(text) is None
+
+
+def _refresh_inst(cid, state_text, lifecycle, name="x"):
+    return {
+        "container_id": cid,
+        "identity": {"instance_id": cid, "name": name},
+        "status": {"text": state_text, "power": state_text},
+        "lifecycle": lifecycle,
+    }
+
+
+def test_plan_refresh_selects_below_threshold_sorted():
+    instances = [
+        _refresh_inst("cid4d", "已关机", "4天2小时后释放", "four"),
+        _refresh_inst("cid1d", "已关机", "1天2小时后释放", "one"),
+        _refresh_inst("cid6d", "已关机", "6天2小时后释放", "six"),
+        _refresh_inst("cidrun", "运行中", "关机15天后释放", "run"),
+        _refresh_inst("cidstart", "开机中", "1天2小时后释放", "start"),
+        _refresh_inst("cidunknown", "已关机", "已关机", "unknown"),
+    ]
+    plan = m.plan_refresh(instances, 5.0)
+    assert [c["container_id"] for c in plan["candidates"]] == ["cid1d", "cid4d"]
+    assert [c["container_id"] for c in plan["not_due"]] == ["cid6d"]
+    assert [c["container_id"] for c in plan["running"]] == ["cidrun"]
+    assert [c["container_id"] for c in plan["other"]] == ["cidstart"]
+    assert [c["container_id"] for c in plan["unparsed"]] == ["cidunknown"]
+
+
+def test_plan_refresh_threshold_boundary():
+    instances = [
+        _refresh_inst("cid5d", "已关机", "5天0分后释放"),
+        _refresh_inst("cid5d20h", "已关机", "5天20小时26分后释放"),
+    ]
+    assert m.plan_refresh(instances, 5.0)["candidates"] == []
+    strict = m.plan_refresh([_refresh_inst("cid4d23h", "已关机", "4天23小时59分后释放")], 5.0)
+    assert [c["container_id"] for c in strict["candidates"]] == ["cid4d23h"]
+    loose = m.plan_refresh([instances[1]], 6.0)
+    assert [c["container_id"] for c in loose["candidates"]] == ["cid5d20h"]
+
+
+def test_plan_refresh_zero_threshold_disables_refresh():
+    instances = [_refresh_inst("cid4d", "已关机", "4天后释放")]
+    assert m.plan_refresh(instances, 0)["candidates"] == []
+
+
+def test_count_nocard_active():
+    instances = [
+        _refresh_inst("run-nocard", "运行中 无卡模式", "关机15天后释放"),
+        _refresh_inst("start-nocard", "开机中 无卡模式", "关机15天后释放"),
+        _refresh_inst("run-gpu", "运行中", "关机15天后释放"),
+        _refresh_inst("stop", "已关机", "5天后释放"),
+    ]
+    assert m.is_nocard_active(instances[0]) is True
+    assert m.is_nocard_active(instances[1]) is True
+    assert m.is_nocard_active(instances[2]) is False
+    assert m.count_nocard_active(instances) == 2
+
+
+def test_is_nocard_slot_limit_text():
+    assert m.is_nocard_slot_limit_text("无卡模式实例数量已达上限，最多同时存在 2 个") is True
+    assert m.is_nocard_slot_limit_text("当前无卡模式实例达到限制") is True
+    assert m.is_nocard_slot_limit_text("无卡模式开机") is False
+    assert m.is_nocard_slot_limit_text("确认关机吗？按量计费实例关机后GPU将会释放") is False
+    assert m.is_nocard_slot_limit_text("nocard instance limit exceeded") is True
+    assert m.is_nocard_slot_limit_text(None) is False
+
+
+# --- console API normalization ----------------------------------------------
+
+API_NOW = datetime(2026, 12, 6, 19, 0, tzinfo=timezone.utc)
+
+
+def _api_raw(status="shutdown", stopped_at="2026-12-07T02:43:25+08:00", **extra):
+    raw = {
+        "uuid": "555b4b9409-240886b8",
+        "name": "Qikan2",
+        "region_name": "内蒙B区",
+        "machine_alias": "419机",
+        "status": status,
+        "status_at": stopped_at,
+        "stopped_at": {"Time": stopped_at, "Valid": True},
+        "start_mode": "non_gpu",
+        "snapshot_gpu_alias_name": "RTX 3090",
+        "req_gpu_amount": 1,
+        "charge_type": "payg",
+        "disk_health_status": "normal",
+        "root_fs_used_rate": 0.85,
+    }
+    raw.update(extra)
+    return raw
+
+
+def test_parse_api_time_accepts_iso_and_valid_object():
+    parsed = m.parse_api_time({"Time": "2026-12-07T02:43:25+08:00", "Valid": True})
+    assert parsed is not None
+    assert parsed.utcoffset().total_seconds() == 8 * 3600
+    assert m.parse_api_time({"Time": "2026-12-07T02:43:25+08:00", "Valid": False}) is None
+    assert m.parse_api_time("0001-01-01T00:00:00Z") is None
+    assert m.parse_api_time("not-a-time") is None
+    assert m.parse_api_time(None) is None
+
+
+def test_api_release_countdown_uses_stopped_at():
+    out = m.api_release_countdown(_api_raw(), API_NOW)
+    assert out is not None
+    # 15 days from 2026-12-06 18:43:25 UTC minus 19:00 UTC = 14d 23h 43m 25s
+    assert out["total_seconds"] == 14 * 86400 + 23 * 3600 + 43 * 60 + 25
+    assert out["total_days"] == 14.99
+
+
+def test_api_release_countdown_only_for_stopped():
+    assert m.api_release_countdown(_api_raw(status="running"), API_NOW) is None
+    assert m.api_release_countdown(_api_raw(status="starting"), API_NOW) is None
+
+
+def test_normalize_api_instance_stopped():
+    inst = m.normalize_api_instance(_api_raw(), API_NOW)
+    assert inst["container_id"] == "555b4b9409-240886b8"
+    assert inst["identity"]["name"] == "Qikan2"
+    assert inst["status"]["text"] == "已关机"
+    assert inst["lifecycle"].endswith("后释放")
+    assert inst["remaining_seconds"] > 14 * 86400
+    assert inst["disk_health_status"] == "normal"
+    assert m.is_nocard_active(inst) is False
+
+
+def test_normalize_api_instance_running_gpu_and_nocard():
+    gpu = m.normalize_api_instance(_api_raw(status="running", start_mode="gpu"), API_NOW)
+    assert gpu["status"]["text"] == "运行中"
+    assert gpu["lifecycle"] == "关机15天后释放"
+    assert m.is_nocard_active(gpu) is False
+
+    nocard = m.normalize_api_instance(_api_raw(status="running", start_mode="non_gpu"), API_NOW)
+    assert nocard["status"]["text"] == "运行中 无卡模式"
+    assert m.is_nocard_active(nocard) is True
+
+
+def test_normalize_api_instance_starting_nocard():
+    inst = m.normalize_api_instance(_api_raw(status="starting", start_mode="non_gpu"), API_NOW)
+    assert inst["status"]["text"] == "开机中 无卡模式"
+    assert m.is_nocard_active(inst) is True
+
+
+def test_normalize_api_instance_disk_alert_preserved():
+    inst = m.normalize_api_instance(
+        _api_raw(disk_health_status="alert", root_fs_used_rate=0.98), API_NOW
+    )
+    assert inst["disk_health_status"] == "alert"
+    assert inst["root_fs_used_rate"] == 0.98
+
+
+def test_plan_refresh_uses_explicit_remaining_seconds():
+    inst = {
+        "container_id": "api-only",
+        "identity": {"name": "api"},
+        "status": {"text": "已关机"},
+        "lifecycle": None,
+        "remaining_seconds": 4 * 86400,
+        "disk_health_status": "normal",
+    }
+    plan = m.plan_refresh([inst], 5.0)
+    assert [c["container_id"] for c in plan["candidates"]] == ["api-only"]
+    assert plan["candidates"][0]["remaining_days"] == 4.0
+
+
+def test_format_release_countdown():
+    assert m.format_release_countdown(14 * 86400 + 23 * 3600 + 59 * 60) == "14天23小时59分后释放"
+    assert m.format_release_countdown(0) == "0天0小时0分后释放"
+
+
+def test_list_instances_retries_empty_query(monkeypatch):
+    calls = []
+
+    def fake(args, timeout_s=180):
+        calls.append(list(args))
+        if len(calls) == 1:
+            return {"success": True, "instances": []}
+        return {"success": True, "instances": [{"container_id": "x"}]}
+
+    monkeypatch.setattr(m, "run_autodlctl_json", fake)
+    got = m._list_instances("x")
+    assert [inst["container_id"] for inst in got] == ["x"]
+    assert len(calls) == 2

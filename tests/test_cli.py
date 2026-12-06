@@ -26,7 +26,7 @@ def test_cli_subcommand_surface():
         "supervisor", "doctor", "host-key",
     } <= cmds
     # legacy passthrough preserved
-    assert {"list", "detail", "check-gpu", "diagnose", "start", "stop", "balance"} <= cmds
+    assert {"list", "detail", "check-gpu", "diagnose", "start", "stop", "balance", "refresh"} <= cmds
 
 
 def test_profile_add_requires_full_id(tmp_path):

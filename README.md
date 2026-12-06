@@ -31,6 +31,7 @@ The adapter wraps [`autodlctl`](https://pypi.org/project/autodlctl/) (Playwright
 - **Credential redaction** — SSH passwords default to `[REDACTED]`; opt-in via `--reveal-credentials`
 - **Diagnosis verdicts** — `diagnose` combines console-API fields (`started_at`/`stopped_at`/`timed_shutdown_at`/`oom_killed`) with an SSH reachability probe to separate network loss from real shutdowns; never invents platform causes (a plain stopped instance is `control_plane_shutdown`, not "maintenance")
 - **No-card mode** — `start --mode nocard` boots an instance without GPU (CPU-limited) for code inspection / config edits; SKILL.md enforces "shut down when done"
+- **Refresh soon-to-expire instances** — `refresh` reads the console instance API (fully paginated, `stopped_at`-based countdown), finds stopped instances below the 5-day release threshold, boots each via `power_on` with `payload=non_gpu`, waits until the API confirms `running`, then calls `power_off` and verifies `shutdown`; it runs strictly serial, refuses to start when the platform's 2-nocard-instance limit is already reached, and skips `disk_health_status=alert` instances by default (a nearly full system disk may make shutdown unbootable)
 
 ## Requirements
 
@@ -58,13 +59,18 @@ pip install -e . playwright
 # 2. log in once (opens a browser; session is saved to ~/.config/autodlctl/storage_state.json)
 autodlctl auth --headless false --pause-seconds 150
 
-# 3. list instances
+# 3. refresh instances whose 15-day release countdown is nearly over
+#    (no instance id / no --confirm; preview with --dry-run)
+#    disk-alert instances are skipped by default; override with --include-disk-alert
+python -X utf8 scripts\autodl_manager.py refresh
+
+# 4. list instances
 python -X utf8 scripts\autodl_manager.py list
 
-# 4. start (preview first, then confirm)
+# 5. start (preview first, then confirm)
 python -X utf8 scripts\autodl_manager.py start --instance <container_id> --confirm
 
-# 5. stop (preview first, then confirm)
+# 6. stop (preview first, then confirm)
 python -X utf8 scripts\autodl_manager.py stop --instance <container_id> --confirm
 ```
 
@@ -104,6 +110,10 @@ adl supervisor once        # one reconcile pass
 adl doctor
 adl host-key               # list TOFU-known hosts
 adl host-key --replace --instance <container_id>   # re-trust a changed host key
+
+# refresh stopped instances below the 5-day release threshold (legacy passthrough)
+adl refresh
+adl refresh --dry-run --days 6
 ```
 
 Power events, idle transitions, revocations and failsafe renewals are all recorded in the audit
@@ -115,7 +125,12 @@ always UTF-8 regardless of what the console displays.
 
 ## Safety model
 
-- **Preview → confirm**: write operations never execute without `--confirm`.
+- **Preview → confirm**: write operations never execute without `--confirm`. The one exception is
+  `refresh`: it is a bounded maintenance loop (nocard boot + immediate stop for stopped instances below
+  the release threshold), never destroys/releases an instance, and supports `--dry-run` for a preview.
+  It uses the console's own `power_on`/`power_off` API, verifies `start_mode=non_gpu` and
+  `status=running` before stopping, and skips `disk_health_status=alert` unless
+  `--include-disk-alert` is given.
 - **Exact identity**: only full `container_id` values are accepted for writes; names are read-only and must resolve uniquely (no substring/first-row matching).
 - **Idempotent**: `start` on a running instance and `stop` on a stopped one are no-ops with a `skipped` receipt.
 - **Receipts**: after every action the adapter re-reads the console API and returns `started_at`/`stopped_at`/`status_at`.
@@ -126,10 +141,11 @@ always UTF-8 regardless of what the console displays.
 python -X utf8 -m pytest tests -v
 ```
 
-162 unit tests cover state normalization, unique instance resolution, destructive-action blocking,
-credential redaction, diagnosis classification, the lease state machine, idle heuristics, failsafe
-CAS semantics, job-wrapper command building (with a fake SSH remote), and the supervisor authority
-boundary (its module contains no start call).
+202 unit tests cover state normalization, unique instance resolution, destructive-action blocking,
+credential redaction, diagnosis classification, console-API normalization, release-countdown parsing,
+refresh planning, nocard-slot counting, disk-alert preservation, the lease state machine, idle
+heuristics, failsafe CAS semantics, job-wrapper command building (with a fake SSH remote), and the
+supervisor authority boundary (its module contains no start call).
 
 ## License
 

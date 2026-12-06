@@ -32,7 +32,10 @@ def _has_argument(parser, cmd: str, flag: str) -> bool:
 
 def test_legacy_subcommand_set_stable():
     cmds = _subcommands(legacy.build_parser())
-    assert cmds == {"list", "detail", "check-gpu", "diagnose", "watch", "start", "stop", "balance", "ssh-info"}
+    assert cmds == {
+        "list", "detail", "check-gpu", "diagnose", "watch",
+        "start", "stop", "balance", "ssh-info", "refresh",
+    }
 
 
 def test_legacy_write_gates_present():
@@ -54,6 +57,16 @@ def test_legacy_read_commands_exist():
     assert _has_argument(parser, "watch", "--max-runs")
     assert _has_argument(parser, "diagnose", "--instance")
     assert _has_argument(parser, "check-gpu", "--instance")
+
+
+def test_refresh_command_is_confirm_free():
+    parser = legacy.build_parser()
+    assert "refresh" in _subcommands(parser)
+    assert _has_argument(parser, "refresh", "--days")
+    assert _has_argument(parser, "refresh", "--dry-run")
+    assert _has_argument(parser, "refresh", "--max-instances")
+    assert _has_argument(parser, "refresh", "--include-disk-alert")
+    assert not _has_argument(parser, "refresh", "--confirm")
 
 
 def test_legacy_list_filters_present():
